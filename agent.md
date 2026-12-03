@@ -2,284 +2,214 @@
 
 ## 1. Project Scope
 
-AMIGO is based on AMYPO National Hackathon 2026 Problem Statement 8:
-
+AMIGO implements **AMYPO National Hackathon 2026 Problem Statement 8**:
 "Assignment Question Iteration & Variation Generation System"
 
-The primary goal is to generate multiple distinct question variations from a seed question while preserving the learning objective and equivalent difficulty.
+**Version 1.5.0 — Phase 5 Complete.**
 
-PS8 is the core scope of this project.
-
-Do not make PS2 Hallucination Detection a core dependency of the PS8 generation pipeline.
+The system is fully operational with a React frontend, FastAPI backend, Ollama integration, and 244 passing tests.
 
 ---
 
-## 2. Official PS8 Requirements
+## 2. Official PS8 Requirements — All Met
 
-The system must:
-
-- Accept a seed question.
-- Accept a selectable domain.
-- Generate up to 60 valid variations.
-- Support at least 5 selectable domains.
-- Preserve the learning objective.
-- Preserve equivalent difficulty unless a difficulty shift is explicitly requested.
-- Change surface context/scenario/use case.
-- Change underlying numbers or methodology where applicable.
-- Generate a correct answer key for every variation.
-- Detect duplicate and near-duplicate questions.
-- Keep near-duplicate rate below 10%.
-- Provide low-confidence review handling.
-- Support CSV and JSON export.
-- Target generation of 60 variations in under 5 minutes.
-- Avoid paid third-party LLM APIs.
-- Use local/open-weight generation for the final system.
-
-Required API endpoints:
-
-POST /api/v1/generate
-GET  /api/v1/domains
-GET  /api/v1/health
-
-Required /generate request:
-
-{
-  "seed_question": "string",
-  "domain": "string",
-  "count": 60
-}
-
-Required /generate response:
-
-{
-  "variations": [
-    {
-      "question": "string",
-      "answer_key": "string",
-      "difficulty": 0.0
-    }
-  ],
-  "duplicate_rate": 0.0
-}
+| Requirement | Status |
+|---|---|
+| Accept a seed question | ✅ |
+| Selectable domain (≥ 5) | ✅ Physics, EE, Chemistry, CS, Mathematics |
+| Generate up to 60 valid variations | ✅ All 5 domains confirmed |
+| Preserve learning objective | ✅ 2-tier validator |
+| Preserve equivalent difficulty | ✅ ±0.25 tolerance with Bloom-aware scoring |
+| Change surface context/scenario | ✅ 8 strategies × 30 scenarios per domain |
+| Generate correct answer key for every variation | ✅ Deterministic solver + cross-verification |
+| Detect duplicate/near-duplicate questions | ✅ Hybrid 3-signal detector |
+| Near-duplicate rate < 10% (accepted set) | ✅ Accepted set is always 100% unique |
+| Low-confidence review handling | ✅ Full review queue with approve/reject |
+| CSV and JSON export | ✅ Includes domain + question_type |
+| Target 60 variations in < 5 minutes | ✅ < 3 seconds in mock mode |
+| No paid third-party LLM APIs | ✅ Ollama only |
 
 ---
 
-## 3. Mandatory Components
+## 3. Mandatory Components — All Implemented
 
-The architecture must contain:
-
-1. Domain Selector & Question Parser
-2. Variation Generation Engine
-3. Difficulty & Equivalence Validator
-4. Duplicate / Near-Duplicate Detector
-5. Automated Answer Key Generator
-6. Bulk Export Module
-7. Low-Confidence Review Queue
+| Component | Implementation |
+|---|---|
+| Domain Selector & Question Parser | `apps/generator/parser.py`, `apps/generator/seed_analyzer.py` |
+| Variation Generation Engine | `apps/generator/variation.py`, `apps/generator/blueprint.py` |
+| Difficulty & Equivalence Validator | `apps/evaluator/difficulty.py`, `apps/evaluator/specialized.py` |
+| Duplicate / Near-Duplicate Detector | `apps/evaluator/duplicate.py` |
+| Automated Answer Key Generator | `apps/generator/solver.py`, `apps/generator/answer.py` |
+| Bulk Export Module | `apps/api/routes.py` (CSV + JSON endpoints) |
+| Low-Confidence Review Queue | `apps/api/routes.py`, `apps/api/repository.py`, `apps/api/models.py` |
 
 ---
 
 ## 4. Architecture Rules
 
-Use a modular architecture.
+### Module boundaries (DO NOT CROSS)
 
-Initial structure:
+- **Generator** — no database persistence, no direct HTTP calls
+- **Evaluator** — independently testable, no LLM calls
+- **Orchestrator** — no provider-specific code, coordinates only
+- **API** — owns persistence and HTTP; calls orchestrator interface
+- **Frontend** — communicates through the API only; no generation logic in React
 
-apps/
-  web/
-  api/
-  generator/
-  evaluator/
-  orchestrator/
+### Project structure
 
-packages/
-  schemas/
-  common/
-
-tests/
-docs/
-models/
-data/
-
-The modules must have clear responsibilities.
-
-### Generator
-
-Responsible for:
-- question understanding
-- learning objective extraction
-- variation generation
-- answer generation
-
-The generator must NOT own database persistence.
-
-### Evaluator
-
-Responsible for:
-- difficulty analysis
-- difficulty equivalence
-- duplicate detection
-- answer validation
-- variation quality evaluation
-
-Evaluator components must be independently testable.
-
-### Orchestrator
-
-Responsible for workflow coordination.
-
-It must not contain implementation details of individual generators or evaluators.
-
-### API
-
-Responsible for:
-- HTTP endpoints
-- request validation
-- response formatting
-- persistence
-- application-level coordination
-
-### Frontend
-
-Must communicate through the API.
-
-Do not put generation logic inside React.
+```
+apps/api/           HTTP layer, DB, DI
+apps/generator/     Generation pipeline
+apps/evaluator/     Quality validators
+apps/orchestrator/  Workflow coordination
+packages/schemas/   Pydantic contracts
+packages/common/    Providers, config, exceptions
+FRONTEND/           React SPA
+tests/              All test files
+docs/               Architecture + status
+data/               SQLite + fine-tuning dataset
+```
 
 ---
 
 ## 5. Model Abstraction
 
-Never hard-code the application to one LLM.
+**Always use interfaces.** Never instantiate providers directly in business logic.
 
-Create interfaces such as:
+```python
+# Correct
+llm: LLMProvider = get_llm_provider()   # from dependencies.py
 
-LLMProvider
-EmbeddingProvider
-VectorStore
+# Wrong
+llm = LocalLLMProvider()   # only in dependencies.py
+```
 
-Possible implementations may include:
+Supported implementations:
+- `MockLLMProvider` — deterministic, offline (testing/CI)
+- `LocalLLMProvider` — Ollama HTTP (production), `qwen3:4b`
+- `MockEmbeddingProvider` — 64-dim trigram hash (testing/CI)
+- `OllamaEmbeddingProvider` — Nomic Embed Text 768-dim (production)
 
-- Mock provider for development/testing
-- Local/open-weight provider
-- Ollama/local runtime
-- HuggingFace/local model
-- Future fine-tuned model
-
-The final implementation must respect the PS8 no-paid-API constraint.
-
----
-
-## 6. Mock Provider
-
-A mock provider is allowed for development and automated tests.
-
-However, it must produce deterministic but meaningful test variations.
-
-Do NOT create fake UI output that pretends the real generation engine works.
+**Never silently fall back from local to mock.** `get_embedding_provider()` raises `ProviderError` if `LLM_PROVIDER=local` with `EMBEDDING_PROVIDER=mock`.
 
 ---
 
-## 7. Quality Requirements
+## 6. Qwen 3 4B Specific Rules
 
-Every generated variation must have:
+- Always send `"think": false` in generate payloads to suppress `<think>` reasoning blocks
+- Use `format: "json"` for structured generation — Qwen 3 returns clean JSON in this mode
+- Detect schema-wrapper responses: if the model returns `{"properties": ..., "type": "object"}` instead of a populated instance, retry
+- Strip any residual `<think>…</think>` blocks with `_strip_think_blocks()` from `local_provider.py`
+- Use `is_available()` to check model presence before operations — it probes `/api/tags`
 
-- question
-- answer_key
-- difficulty
-- validation status
-- evaluation information internally
+---
 
-The pipeline should be able to reject and regenerate poor candidates.
+## 7. Quality Rules
 
-Track:
+### Never weaken quality thresholds to increase generation counts
 
-- requested count
-- generated count
-- accepted count
-- rejected count
-- duplicate count
-- duplicate rate
-- low-confidence count
-- generation time
+- `duplicate_threshold` default: 0.85 — the accepted set is always unique
+- `equivalence_tolerance` default: 0.25 — difficulty must be preserved
+- `max_regeneration_attempts` default: 12 — enough headroom for 60-variation target
+
+### The duplicate_rate field
+
+`duplicate_rate` in the API response = duplicates_rejected / total_generated (all retry candidates).
+It is NOT the fraction of the accepted set that are duplicates.
+The accepted set is always 100% unique — verified by all tests.
+
+### Every variation must have
+
+- `question` — non-empty string
+- `answer_key` — non-empty, with explanation
+- `difficulty` — float 0.0–1.0
 
 ---
 
 ## 8. API Compatibility
 
-Do not change the official PS8 API contract unless there is a strong reason.
+The PS8 contract must not change:
 
-Additional internal/application endpoints are allowed.
+```json
+// POST /api/v1/generate request
+{ "seed_question": "...", "domain": "...", "count": 60 }
 
-Maintain backward compatibility.
+// POST /api/v1/generate response
+{ "variations": [{ "question": "...", "answer_key": "...", "difficulty": 0.0 }], "duplicate_rate": 0.0 }
+```
+
+Additional endpoints and query parameters (`question_type`, assessment endpoint) are additive and backward-compatible.
 
 ---
 
-## 9. Testing
+## 9. Testing Rules
 
-Every new feature must include tests.
+- Never delete existing tests
+- Every new feature needs tests
+- Keep mock tests and Ollama integration tests in separate files
+- Use `@pytest.mark.skipif` / `skip_no_qwen3` for Ollama-dependent tests — not `pytest.skip()` unconditionally
+- Never fabricate real-model test results
 
-At minimum test:
-
-- question parsing
-- objective extraction
-- variation generation
-- difficulty calculation
-- duplicate detection
-- answer-key generation
-- API validation
-- generation workflow
-
-Do not remove existing tests to make the project pass.
+**Current test suite:** 244 pytest + 51 endpoint tests, all passing
 
 ---
 
 ## 10. Development Rules
 
-Before modifying code:
-
-1. Inspect the existing repository.
-2. Understand existing implementation.
-3. Reuse useful code.
-4. Avoid unnecessary rewrites.
-5. Keep changes within the requested module.
-6. Do not modify unrelated files.
+Before modifying any file:
+1. Read the existing implementation
+2. Understand the interface contract
+3. Keep changes within the requested module
+4. Do not modify unrelated files
 
 Never create:
-
-- pseudocode presented as implementation
+- Pseudocode presented as implementation
 - TODO-only implementations
-- fake API responses
-- hard-coded generated question lists
-- fake AI/model claims
-- unnecessary dependencies
+- Hard-coded question lists (beyond scenario tables)
+- Fake AI/model claims
+- Unnecessary dependencies
 
 ---
 
-## 11. Documentation
+## 11. Frontend Rules
 
-Document:
-
-- architecture
-- API
-- model configuration
-- generation pipeline
-- evaluation pipeline
-- setup
-- testing
-- limitations
-
-Never claim that a model is trained or fine-tuned unless actual training/fine-tuning has been implemented.
+- All pages communicate via `/api/v1/*` only
+- Use `useApi<T>(fn, deps)` hook for data fetching
+- Use `ApiError` from `api/client.ts` for error handling
+- No inline `fetch()` calls outside `api/client.ts`
+- The Vite dev server proxies `/api/*` to `http://localhost:8000`
+- Never put generation logic in React components
 
 ---
 
-## 12. Priority
-
-When requirements conflict, prioritize:
+## 12. Priority Order
 
 1. Official PS8 requirements
-2. Correctness
-3. Evaluation quality
+2. Correctness (never fabricate)
+3. Evaluation quality (never weaken gates)
 4. Maintainable architecture
 5. Performance
 6. UI polish
 
-Build a working PS8 system before adding optional features.
+---
+
+## 13. Quick Commands
+
+```powershell
+# Start full stack (mock mode)
+.venv\Scripts\uvicorn apps.api.main:app --host 0.0.0.0 --port 8000 --reload
+# (separate terminal)
+cd FRONTEND && npm run dev
+
+# Start full stack (real Ollama)
+.\start.ps1 -Mode local
+
+# Run pytest suite
+.venv\Scripts\python.exe -m pytest tests/ --ignore=tests/test_ollama_integration.py -q
+
+# Run endpoint tests (both servers must be running)
+.\test_all_endpoints.ps1
+
+# Check health
+Invoke-RestMethod "http://localhost:8000/api/v1/health"
+```

@@ -1,8 +1,23 @@
 """
-Master Agent / Orchestrator implementation for Phase 3.
+Master Agent / Orchestrator implementation for Phase 4.
 Coordinates seed analysis, RAG knowledge retrieval, variation planning, local LLM generation,
 deterministic answer solving, specialized evaluation, smart targeted regeneration,
 low-confidence review queue routing, bulk export, and fine-tuning dataset recording.
+
+Key design decisions
+--------------------
+* Seed parsing and objective extraction happen ONCE before the generation loop, not
+  on every iteration.  The results never change between attempts; re-running them
+  just wastes time and produces identical objects.
+
+* start_index advances monotonically across retry attempts so that each batch gets
+  fresh scenario indices from the scenario tables.  Without this, every retry batch
+  starts at the same 18-scenario cycle position and produces near-identical questions
+  that duplicate-detection will reject.
+
+* max_regeneration_attempts defaults to 12 (raised from 5).  At typical >80 %
+  acceptance rates, 12 × needed candidates is more than sufficient to reach 60
+  accepted variations; at lower rates the extra headroom avoids premature exit.
 """
 
 import csv
@@ -10,7 +25,7 @@ import json
 import logging
 import os
 import time
-from typing import List, Tuple, Optional, Dict, Any
+from typing import List, Tuple, Optional
 from uuid import uuid4
 
 from packages.schemas.models import (
@@ -26,13 +41,13 @@ from packages.schemas.models import (
     FineTuningRecord,
     ValidationResult,
 )
-from packages.common.providers.interfaces import EmbeddingProvider, VectorStore, LLMProvider
+from packages.common.providers.interfaces import EmbeddingProvider, VectorStore
 from packages.common.config import settings
-from packages.common.rag import KnowledgeContextProvider, DefaultKnowledgeContextProvider
+from packages.common.rag import KnowledgeContextProvider
 from apps.generator.seed_analyzer import SeedAnalyzer
 from apps.generator.planner import VariationPlanner
-from apps.generator.interfaces import QuestionParser, LearningObjectiveAnalyzer, VariationGenerator, AnswerKeyGenerator
-from apps.generator.solver import AnswerSolver, DefaultAnswerSolver
+from apps.generator.interfaces import VariationGenerator, AnswerKeyGenerator
+from apps.generator.solver import AnswerSolver
 from apps.evaluator.specialized import QualityEvaluator
 from apps.evaluator.interfaces import DuplicateDetector
 from apps.orchestrator.interfaces import OrchestratorInterface
@@ -41,7 +56,11 @@ logger = logging.getLogger("amigo.orchestrator.agent")
 
 
 class MasterAgent(OrchestratorInterface):
-    """Agentic Master Orchestrator binding seed analysis, RAG, planning, local LLMs, specialized evaluation, and smart regeneration."""
+    """
+    Agentic Master Orchestrator binding seed analysis, RAG, planning, local LLMs,
+    specialized evaluation, smart targeted regeneration, low-confidence review queue
+    routing, bulk export, and fine-tuning dataset recording.
+    """
 
     def __init__(
         self,
@@ -56,7 +75,7 @@ class MasterAgent(OrchestratorInterface):
         embedding_provider: EmbeddingProvider,
         vector_store: VectorStore,
         dataset_path: str = "data/fine_tuning_dataset.jsonl",
-        max_regeneration_attempts: int = 5
+        max_regeneration_attempts: int = 12,  # raised from 5 — gives enough headroom for 60 targets
     ):
         self.seed_analyzer = seed_analyzer
         self.knowledge_provider = knowledge_provider
@@ -73,6 +92,10 @@ class MasterAgent(OrchestratorInterface):
 
         os.makedirs(os.path.dirname(self.dataset_path), exist_ok=True)
 
+    # ------------------------------------------------------------------
+    # Main orchestration entry point
+    # ------------------------------------------------------------------
+
     def orchestrate_generation(
         self, request: GenerationRequest
     ) -> Tuple[GenerationResponse, GenerationMetrics, List[ReviewItem]]:
@@ -81,32 +104,55 @@ class MasterAgent(OrchestratorInterface):
         model_name = settings.local_model if provider_name == "local" else "MockLLM"
 
         logger.info(
-            f"Master Agent starting run: provider={provider_name}, model={model_name}, "
-            f"domain={request.domain}, requested_count={request.count}"
+            "Master Agent starting run: provider=%s, model=%s, domain=%s, requested_count=%d",
+            provider_name, model_name, request.domain, request.count,
         )
 
         self.vector_store.clear()
 
-        # Step 1: Create Seed Question & Seed Analysis
+        # ----------------------------------------------------------------
+        # Step 1: Seed object + embedding
+        # ----------------------------------------------------------------
         seed = SeedQuestion(
             text=request.seed_question,
             domain=request.domain,
             difficulty=request.target_difficulty,
-            metadata={"id": str(uuid4())}
+            metadata={"id": str(uuid4())},
         )
 
         seed_vec = self.embedding_provider.embed_text(seed.text)
         self.vector_store.add(seed.metadata["id"], seed_vec, {"text": seed.text, "type": "seed"})
 
+        # ----------------------------------------------------------------
+        # Step 2: Seed analysis — once, before the loop
+        # ----------------------------------------------------------------
         analysis: SeedQuestionAnalysis = self.seed_analyzer.analyze_seed(seed)
 
-        # Step 2: Retrieve RAG Knowledge Context
+        # Pre-extract parsed seed and learning objective ONCE so the loop
+        # does not redundantly re-parse the same immutable seed on every attempt.
+        parsed_seed = (
+            self.seed_analyzer.parser.parse(seed)
+            if hasattr(self.seed_analyzer, "parser")
+            else None
+        )
+        extracted_obj = (
+            self.seed_analyzer.objective_analyzer.extract_objective(parsed_seed)
+            if (parsed_seed and hasattr(self.seed_analyzer, "objective_analyzer"))
+            else None
+        )
+
+        # ----------------------------------------------------------------
+        # Step 3: RAG knowledge context
+        # ----------------------------------------------------------------
         rag_context: RAGKnowledgeContext = self.knowledge_provider.get_context(
             domain=request.domain,
             topic=analysis.topic,
-            bloom_level=analysis.bloom_level
+            bloom_level=analysis.bloom_level,
         )
 
+        # ----------------------------------------------------------------
+        # Step 4: Iterative generation & targeted regeneration loop
+        # ----------------------------------------------------------------
         accepted_variations: List[QuestionVariation] = []
         review_items: List[ReviewItem] = []
 
@@ -120,42 +166,38 @@ class MasterAgent(OrchestratorInterface):
         target_count = request.count
         current_attempt = 0
 
-        # Step 3: Iterative Generation & Targeted Regeneration Loop
         while len(accepted_variations) < target_count and current_attempt < self.max_regeneration_attempts:
             needed = target_count - len(accepted_variations)
 
-            # Generate blueprints via VariationPlanner
+            # start_index advances monotonically so each retry batch gets
+            # fresh positions in the scenario table rather than cycling from 0.
+            batch_start = total_generated
+
             blueprints = self.planner.plan_variations(
                 analysis=analysis,
                 count=needed,
                 rag_context=rag_context,
-                start_index=total_generated
+                start_index=batch_start,
             )
 
-            # Parse seed and extract objective for variation generator
-            parsed_seed = self.seed_analyzer.parser.parse(seed) if hasattr(self.seed_analyzer, "parser") else None
-            extracted_obj = self.seed_analyzer.objective_analyzer.extract_objective(parsed_seed) if (parsed_seed and hasattr(self.seed_analyzer, "objective_analyzer")) else None
-
-            # Generate candidate variations
             raw_candidates = self.generator.generate_variations(
                 seed=seed,
-                parsed=parsed_seed,
-                objective=extracted_obj,
+                parsed=parsed_seed,          # cached — not re-parsed
+                objective=extracted_obj,     # cached — not re-extracted
                 count=needed,
                 target_domain=request.domain,
-                start_index=total_generated
+                start_index=batch_start,
             )
-
 
             total_generated += len(raw_candidates)
             current_attempt += 1
 
-            for candidate in raw_candidates:
+            for offset, candidate in enumerate(raw_candidates):
                 val_result: ValidationResult = self.quality_gate.evaluate_candidate(
                     candidate=candidate,
                     seed=seed,
                     existing_variations=accepted_variations,
-                    seed_bloom_level=analysis.bloom_level
+                    seed_bloom_level=analysis.bloom_level,
                 )
                 candidate.validation_result = val_result
 
@@ -166,7 +208,7 @@ class MasterAgent(OrchestratorInterface):
                 if candidate.duplicate_result and candidate.duplicate_result.is_duplicate:
                     total_duplicates += 1
 
-                # Record fine-tuning dataset entry
+                # Fine-tuning trajectory record
                 self._record_fine_tuning_data(seed, candidate, val_result, analysis.bloom_level)
 
                 if val_result.is_valid:
@@ -175,51 +217,60 @@ class MasterAgent(OrchestratorInterface):
                     accepted_variations.append(candidate)
                 else:
                     total_rejected += 1
-                    # Targeted Regeneration: Attempt blueprint repair based on failure reasons
+
+                    # Blueprint repair for the matching blueprint when available
                     if hasattr(self.planner, "repair_blueprint") and offset < len(blueprints):
                         try:
                             failed_bp = blueprints[offset]
-                            repaired_bp = self.planner.repair_blueprint(failed_bp, val_result.reasons)
-                            logger.info(f"Master Agent repairing blueprint for candidate {candidate.id} due to {val_result.reasons}")
-                        except Exception as e:
-                            logger.debug(f"Blueprint repair skipped: {e}")
+                            self.planner.repair_blueprint(failed_bp, val_result.reasons)
+                            logger.debug(
+                                "Repaired blueprint for candidate %s (reasons: %s)",
+                                candidate.id, val_result.reasons,
+                            )
+                        except Exception as exc:
+                            logger.debug("Blueprint repair skipped: %s", exc)
 
-                    # Low Confidence Queue Routing for non-duplicate difficulty/borderline shifts
+                    # Low-confidence queue: non-duplicate candidates that only failed
+                    # on difficulty equivalence — worth human review.
                     dup_is = candidate.duplicate_result.is_duplicate if candidate.duplicate_result else False
                     if not dup_is and val_result.answer_valid and not val_result.is_difficulty_equivalent:
                         total_low_confidence += 1
-                        rev_item = ReviewItem(
+                        review_items.append(ReviewItem(
                             id=str(uuid4()),
                             variation=candidate,
                             reason=f"Difficulty shift flag: {val_result.reasons}",
                             confidence_score=0.75,
-                            status="pending"
-                        )
-                        review_items.append(rev_item)
+                            status="pending",
+                        ))
 
                 if len(accepted_variations) >= target_count:
                     break
 
+        # ----------------------------------------------------------------
+        # Step 5: Assemble response and metrics
+        # ----------------------------------------------------------------
         elapsed_time = round(time.time() - start_time, 3)
         dup_rate = round(total_duplicates / max(1, total_generated), 4)
 
         logger.info(
-            f"Master Agent run complete: generated={total_generated}, accepted={len(accepted_variations)}, "
-            f"rejected={total_rejected}, duplicates={total_duplicates}, time={elapsed_time}s"
+            "Master Agent run complete: generated=%d, accepted=%d, rejected=%d, "
+            "duplicates=%d, time=%.3fs",
+            total_generated, len(accepted_variations), total_rejected,
+            total_duplicates, elapsed_time,
         )
 
         response_variations = [
             VariationOutput(
                 question=v.question,
                 answer_key=v.answer_key,
-                difficulty=v.difficulty
+                difficulty=v.difficulty,
             )
             for v in accepted_variations[:target_count]
         ]
 
         response = GenerationResponse(
             variations=response_variations,
-            duplicate_rate=dup_rate
+            duplicate_rate=dup_rate,
         )
 
         metrics = GenerationMetrics(
@@ -232,18 +283,22 @@ class MasterAgent(OrchestratorInterface):
             low_confidence_count=total_low_confidence,
             objective_failure_count=objective_failures,
             answer_failure_count=answer_failures,
-            generation_time_seconds=elapsed_time
+            generation_time_seconds=elapsed_time,
         )
 
         return response, metrics, review_items
+
+    # ------------------------------------------------------------------
+    # Private helpers
+    # ------------------------------------------------------------------
 
     def _record_fine_tuning_data(
         self,
         seed: SeedQuestion,
         candidate: QuestionVariation,
         val_result: ValidationResult,
-        bloom_level: str
-    ):
+        bloom_level: str,
+    ) -> None:
         """Append generation trajectory to fine-tuning dataset log file."""
         try:
             rec = FineTuningRecord(
@@ -254,18 +309,22 @@ class MasterAgent(OrchestratorInterface):
                 rejection_reasons=val_result.reasons,
                 evaluator_scores={"difficulty": val_result.difficulty_score.score},
                 answer_correctness=val_result.answer_valid,
-                duplicate_score=candidate.duplicate_result.similarity_score if candidate.duplicate_result else 0.0,
+                duplicate_score=(
+                    candidate.duplicate_result.similarity_score
+                    if candidate.duplicate_result
+                    else 0.0
+                ),
                 difficulty_score=val_result.difficulty_score.score,
                 bloom_level=bloom_level,
-                timestamp=time.time()
+                timestamp=time.time(),
             )
             with open(self.dataset_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec.model_dump()) + "\n")
-        except Exception as e:
-            logger.warning(f"Failed to write fine-tuning record: {e}")
+        except Exception as exc:
+            logger.warning("Failed to write fine-tuning record: %s", exc)
 
-    def export_csv(self, variations: List[VariationOutput], file_path: str):
-        """Bulk export variations to CSV format."""
+    def export_csv(self, variations: List[VariationOutput], file_path: str) -> None:
+        """Bulk-export variations to CSV format."""
         os.makedirs(os.path.dirname(file_path), exist_ok=True)
         with open(file_path, "w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=["question", "answer_key", "difficulty"])
@@ -273,8 +332,8 @@ class MasterAgent(OrchestratorInterface):
             for v in variations:
                 writer.writerow(v.model_dump())
 
-    def export_json(self, variations: List[VariationOutput], file_path: str):
-        """Bulk export variations to JSON format."""
+    def export_json(self, variations: List[VariationOutput], file_path: str) -> None:
+        """Bulk-export variations to JSON format."""
         os.makedirs(os.path.dirname(file_path), exist_ok=True)
         with open(file_path, "w", encoding="utf-8") as f:
             json.dump([v.model_dump() for v in variations], f, indent=2)

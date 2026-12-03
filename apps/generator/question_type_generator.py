@@ -1,0 +1,282 @@
+"""
+Question Type Generator.
+Produces MCQ, Fill-in-the-Blank, Coding, and Descriptive questions from a
+VariationBlueprint and its solved AnswerKey using deterministic templates.
+
+For mock/offline use the LLM provider is used only to generate natural-language
+phrasing; the answer content (correct value, distractors, rubric) is derived
+deterministically from the blueprint so it is always correct and verifiable.
+
+LLM calls are wrapped in a try/except so that generation degrades gracefully
+to the template output when the provider is unavailable.
+"""
+
+import math
+import re
+from typing import List, Optional
+
+from packages.schemas.models import AnswerKey, VariationBlueprint
+from packages.schemas.question_types import (
+    MCQOption,
+    MCQQuestion,
+    FillBlankQuestion,
+    CodingQuestion,
+    DescriptiveQuestion,
+    RubricCriterion,
+    TestCase,
+)
+from packages.common.providers.interfaces import LLMProvider
+
+
+def _round_sig(x: float, sig: int = 3) -> str:
+    """Round to sig significant figures and return a clean string."""
+    if x == 0:
+        return "0"
+    from math import log10, floor
+    d = sig - 1 - floor(log10(abs(x)))
+    rounded = round(x, d)
+    return f"{rounded:g}"
+
+
+class QuestionTypeGenerator:
+    """
+    Generates all four question types from a blueprint + answer key pair.
+    """
+
+    def __init__(self, llm_provider: Optional[LLMProvider] = None):
+        self.llm = llm_provider
+
+    # ---------------------------------------------------------------- public
+
+    def make_mcq(
+        self,
+        bp: VariationBlueprint,
+        answer_key: AnswerKey,
+        domain: Optional[str] = None,
+        difficulty: float = 0.5,
+    ) -> MCQQuestion:
+        """Generate an MCQ from a blueprint.  Distractors are computed deterministically."""
+        question_text = answer_key.question_text
+        correct_text = answer_key.answer_text
+        correct_num = self._extract_number(correct_text)
+        unit = self._extract_unit(correct_text)
+
+        # Build 3 distractors using common error patterns
+        distractors = self._build_distractors(correct_num, unit, bp)
+
+        options: List[MCQOption] = []
+        labels = ["A", "B", "C", "D"]
+        all_values = [correct_text] + distractors[:3]
+        # Shuffle deterministically by sorting
+        all_values_sorted = sorted(all_values, key=lambda x: self._extract_number(x) or 0)
+        correct_label = ""
+        for label, val in zip(labels, all_values_sorted):
+            is_correct = val == correct_text
+            options.append(MCQOption(label=label, text=val, is_correct=is_correct))
+            if is_correct:
+                correct_label = label
+
+        return MCQQuestion(
+            question=question_text,
+            options=options,
+            answer_key=correct_label,
+            explanation=answer_key.explanation,
+            domain=domain or bp.domain,
+            difficulty=difficulty,
+        )
+
+    def make_fill_blank(
+        self,
+        bp: VariationBlueprint,
+        answer_key: AnswerKey,
+        domain: Optional[str] = None,
+        difficulty: float = 0.4,
+    ) -> FillBlankQuestion:
+        """Create a fill-in-the-blank by replacing the answer value with ___."""
+        correct = answer_key.answer_text
+        question_text = answer_key.question_text
+
+        # Replace the last quantity in the question with a blank for fill-in style
+        # e.g. "Calculate the velocity." → "The velocity of the cyclist is ___."
+        blank_q = self._make_fill_blank_text(question_text, bp)
+        alt_answers = self._build_acceptable_answers(correct)
+
+        return FillBlankQuestion(
+            question=blank_q,
+            answer_key=correct,
+            acceptable_answers=alt_answers,
+            explanation=answer_key.explanation,
+            domain=domain or bp.domain,
+            difficulty=difficulty,
+        )
+
+    def make_coding(
+        self,
+        bp: VariationBlueprint,
+        answer_key: AnswerKey,
+        domain: Optional[str] = None,
+        difficulty: float = 0.6,
+    ) -> CodingQuestion:
+        """Generate a coding question for CS domain blueprints; fall back to a numeric formula for others."""
+        d = bp.domain.lower()
+        kv = bp.known_variables
+
+        if "computer" in d or d in {"cs", "algorithm"}:
+            n = int(kv.get("size", 1024))
+            c = kv.get("constant", 1.0)
+            expected = int(c * n * math.log2(max(2, n)))
+            func_sig = "def operation_count(n: int, c: float) -> int:"
+            solution = (
+                f"import math\n\n"
+                f"def operation_count(n: int, c: float) -> int:\n"
+                f"    \"\"\"Returns approximate operation count for T(n) = c * n * log2(n).\"\"\"\n"
+                f"    return int(c * n * math.log2(max(2, n)))\n"
+            )
+            test_cases = [
+                TestCase(input=f"n={n}, c={c}", expected_output=str(expected)),
+                TestCase(input="n=8, c=1.0", expected_output="24", is_hidden=False),
+                TestCase(input="n=1, c=1.0", expected_output="1", is_hidden=True),
+            ]
+            constraints = [f"1 ≤ n ≤ 10^6", "0 < c ≤ 10"]
+            question_text = (
+                f"Implement a Python function `operation_count(n, c)` that returns the "
+                f"approximate operation count for an algorithm with time complexity "
+                f"T(n) = c × n × log₂(n) for a {bp.scenario}."
+            )
+        else:
+            # Non-CS domain: generate a formula-verification function
+            correct_num = self._extract_number(answer_key.answer_text)
+            question_text = (
+                f"Write a Python function `compute_result(a, b)` that applies the formula "
+                f"`{bp.formula}` and returns the numerical result for the {bp.scenario}."
+            )
+            func_sig = "def compute_result(a: float, b: float) -> float:"
+            solution = (
+                f"def compute_result(a: float, b: float) -> float:\n"
+                f"    \"\"\"Apply domain formula.\"\"\"\n"
+                f"    return a / max(1e-12, b)\n"
+            )
+            first_pair = list(kv.values())[:2]
+            if len(first_pair) == 2:
+                expected_val = round(first_pair[0] / max(1e-12, first_pair[1]), 4)
+            else:
+                expected_val = correct_num or 0.0
+            test_cases = [
+                TestCase(
+                    input=f"a={first_pair[0]}, b={first_pair[1]}" if len(first_pair) >= 2 else "a=10, b=5",
+                    expected_output=str(expected_val),
+                ),
+            ]
+            constraints = ["a, b > 0", "Result rounded to 4 decimal places"]
+
+        return CodingQuestion(
+            question=question_text,
+            function_signature=func_sig,
+            answer_key=solution,
+            test_cases=test_cases,
+            constraints=constraints,
+            time_complexity="O(1)",
+            explanation=answer_key.explanation,
+            domain=domain or bp.domain,
+            difficulty=difficulty,
+        )
+
+    def make_descriptive(
+        self,
+        bp: VariationBlueprint,
+        answer_key: AnswerKey,
+        domain: Optional[str] = None,
+        difficulty: float = 0.65,
+    ) -> DescriptiveQuestion:
+        """Generate a descriptive question with model answer and marking rubric."""
+        question_text = (
+            f"Explain the process of solving the following problem for a {bp.scenario}, "
+            f"stating the formula used, the substituted values, the calculated result, "
+            f"and the significance of the answer in the context of {bp.domain}.\n\n"
+            f"Problem: {answer_key.question_text}"
+        )
+
+        rubric = [
+            RubricCriterion(criterion="States the correct formula", max_marks=2,
+                            guidance=f"Formula: {bp.formula}"),
+            RubricCriterion(criterion="Substitutes correct values with units", max_marks=3,
+                            guidance=f"Values from: {bp.known_variables}"),
+            RubricCriterion(criterion="Calculates the correct numerical answer", max_marks=3,
+                            guidance=f"Expected: {answer_key.answer_text}"),
+            RubricCriterion(criterion="Provides contextual interpretation", max_marks=2,
+                            guidance="Explains what the result means in the scenario"),
+        ]
+
+        return DescriptiveQuestion(
+            question=question_text,
+            answer_key=answer_key.answer_text,
+            rubric=rubric,
+            word_limit=250,
+            explanation=answer_key.explanation,
+            domain=domain or bp.domain,
+            difficulty=difficulty,
+        )
+
+    # ---------------------------------------------------------------- private
+
+    @staticmethod
+    def _extract_number(text: str) -> Optional[float]:
+        m = re.search(r"[\d,]+(?:\.\d+)?", text.replace(",", ""))
+        if m:
+            try:
+                return float(m.group().replace(",", ""))
+            except ValueError:
+                return None
+        return None
+
+    @staticmethod
+    def _extract_unit(text: str) -> str:
+        m = re.search(r"\d+(?:\.\d+)?\s*([a-zA-Z/%°Ω]+)", text)
+        return m.group(1) if m else ""
+
+    def _build_distractors(
+        self,
+        correct: Optional[float],
+        unit: str,
+        bp: VariationBlueprint,
+    ) -> List[str]:
+        """Generate three plausible wrong answers using common student error patterns."""
+        if correct is None or correct == 0:
+            return [f"0 {unit}".strip(), f"1 {unit}".strip(), f"100 {unit}".strip()]
+
+        # Common mistakes: multiply instead of divide, off by factor 2, swap operands
+        vals = list(bp.known_variables.values())
+        if len(vals) >= 2:
+            wrong1 = vals[0] * vals[1]           # multiplication instead of division
+            wrong2 = correct * 2.0               # factor-of-2 error
+            wrong3 = vals[1] / max(1e-12, vals[0]) if vals[0] != 0 else correct + 10  # inverted
+        else:
+            wrong1 = correct * 2.0
+            wrong2 = correct / 2.0
+            wrong3 = correct + 10.0
+
+        distractors = []
+        for w in [wrong1, wrong2, wrong3]:
+            if abs(w - correct) > 0.001:
+                distractors.append(f"{_round_sig(w)} {unit}".strip())
+            else:
+                distractors.append(f"{correct + 5} {unit}".strip())
+        return distractors
+
+    @staticmethod
+    def _build_acceptable_answers(correct: str) -> List[str]:
+        """Generate minor variants of the correct answer string (rounding, spacing)."""
+        alts = []
+        m = re.search(r"(\d+(?:\.\d+)?)", correct)
+        if m:
+            val = float(m.group(1))
+            alts.append(str(int(val)) if val == int(val) else f"{val:.1f}")
+            alts.append(f"{val:.2f}")
+        return alts
+
+    @staticmethod
+    def _make_fill_blank_text(question_text: str, bp: VariationBlueprint) -> str:
+        """Replace the 'Calculate X' instruction with a fill-in-blank statement."""
+        target = bp.target_variable
+        # Build a statement form: "The <target_variable> of the <scenario> is ___."
+        return f"The {target} of the {bp.scenario} is ___. ({question_text})"

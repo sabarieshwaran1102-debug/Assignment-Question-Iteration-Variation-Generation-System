@@ -1,5 +1,5 @@
 """
-FastAPI Main Application entry point for AMIGO PS8 Backend API.
+FastAPI application entry point for AMIGO PS8 Backend API.
 """
 
 from fastapi import FastAPI
@@ -9,11 +9,10 @@ from apps.api.routes import router as api_router
 
 app = FastAPI(
     title="AMIGO PS8 API",
-    description="Assignment Question Iteration & Variation Generation System",
-    version="1.0.0"
+    description="Assignment Question Iteration & Variation Generation System — AMYPO 2026 PS8",
+    version="1.5.0",
 )
 
-# CORS configuration
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -22,7 +21,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Include official PS8 API routes
 app.include_router(api_router)
 
 if __name__ == "__main__":

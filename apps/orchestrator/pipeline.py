@@ -40,7 +40,7 @@ class GenerationOrchestrator(OrchestratorInterface):
         duplicate_detector: DuplicateDetector,
         embedding_provider: EmbeddingProvider,
         vector_store: VectorStore,
-        max_regeneration_attempts: int = 5
+        max_regeneration_attempts: int = 12,  # raised from 5
     ):
         self.parser = parser
         self.objective_analyzer = objective_analyzer
@@ -100,14 +100,16 @@ class GenerationOrchestrator(OrchestratorInterface):
 
         while len(accepted_variations) < target_count and current_attempt < self.max_regeneration_attempts:
             needed = target_count - len(accepted_variations)
-            
+            # start_index advances monotonically so each retry batch gets fresh scenario positions
+            batch_start = total_generated
+
             raw_candidates = self.generator.generate_variations(
                 seed=seed,
                 parsed=parsed,
                 objective=objective,
                 count=needed,
                 target_domain=request.domain,
-                start_index=total_generated
+                start_index=batch_start,
             )
             
             total_generated += len(raw_candidates)

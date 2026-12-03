@@ -1,0 +1,10 @@
+{
+  "description": "Helps educators generate, validate, review, and export varied academic questions and assessments with quality checks and difficulty controls.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}

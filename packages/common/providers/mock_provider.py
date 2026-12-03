@@ -145,8 +145,33 @@ class MockLLMProvider(LLMProvider):
         prompt_lower = prompt.lower()
         numbers = [float(n) for n in re.findall(r"\d+(?:\.\d+)?", prompt)]
         
-        if domain == "Computer Science":
+        domain_lower = domain.lower()
+        if "computer" in domain_lower or domain_lower == "cs":
             scenarios = CS_ALGORITHM_SCENARIOS
+        elif "electrical" in domain_lower or domain_lower == "ee":
+            scenarios = [
+                ("series resistor circuit", "resistance", "total voltage"),
+                ("parallel circuit branch", "branch resistance", "branch current"),
+                ("RC charging circuit", "capacitance", "charging time constant"),
+                ("RLC resonance circuit", "inductance", "resonant frequency"),
+                ("digital logic gate network", "input combination", "output state"),
+            ]
+        elif "chem" in domain_lower:
+            scenarios = [
+                ("chemical reaction yield experiment", "theoretical yield", "percent yield"),
+                ("gas mixture in a sealed vessel", "partial pressure", "total pressure"),
+                ("acid-base titration", "titrant volume", "solution concentration"),
+                ("reaction rate experiment", "reactant concentration", "reaction rate"),
+                ("equilibrium mixture", "equilibrium concentrations", "equilibrium constant"),
+            ]
+        elif "math" in domain_lower:
+            scenarios = [
+                ("probability experiment", "sample size", "event probability"),
+                ("linear algebra matrix system", "matrix size", "solution vector"),
+                ("definite integral", "integration bounds", "integral value"),
+                ("calculus optimization problem", "parameter value", "maximum result"),
+                ("geometric sequence", "first term", "nth-term value"),
+            ]
         else:
             scenarios = PHYSICS_KINEMATICS_60
 
@@ -159,8 +184,16 @@ class MockLLMProvider(LLMProvider):
         v1 = round(base_num1 * (1.0 + (index + 1) * 0.17), 2)
         v2 = round(base_num2 * (1.0 + (index + 1) * 0.23), 2)
 
+        labels = (
+            "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel",
+            "india", "juliet", "kilo", "lima", "mike", "november", "oscar", "papa",
+            "quebec", "romeo", "sierra", "tango", "uniform", "victor", "whiskey", "xray",
+            "yankee", "zulu",
+        )
+        variant_label = labels[index % len(labels)]
+        topic = f"{topic} in the {variant_label} configuration"
         return (
-            f"[Variation #{index + 1}] For {topic} where {param_name} = {v1:.2f} "
+            f"[Variation #{index + 1}] {variant_label}: For {topic} where {param_name} = {v1:.2f} "
             f"and secondary parameter = {v2:.2f}, calculate the {target_metric}."
         )
 

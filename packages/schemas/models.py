@@ -102,7 +102,7 @@ class GenerationRequest(BaseModel):
     """Official PS8 API Generation Request format."""
     seed_question: str = Field(..., description="The seed question to iterate upon")
     domain: str = Field(..., description="Selectable domain/subject area")
-    count: int = Field(default=60, ge=1, le=200, description="Number of question variations to generate")
+    count: int = Field(default=60, ge=1, le=60, description="Number of question variations to generate, maximum 60")
     target_difficulty: Optional[float] = Field(default=None, ge=0.0, le=1.0, description="Optional requested difficulty level")
 
 

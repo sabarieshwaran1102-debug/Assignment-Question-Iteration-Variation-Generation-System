@@ -3,7 +3,27 @@ Unit tests for Provider interfaces and Mock implementation.
 """
 
 from packages.common.providers.mock_provider import MockLLMProvider, MockEmbeddingProvider, MockVectorStore
+import pytest
+import urllib.request
+from unittest.mock import patch
+
+from packages.common.exceptions import ProviderError
+from packages.common.providers.ollama_embedding_provider import OllamaEmbeddingProvider
 from packages.schemas.models import AnswerKey
+
+
+class FakeEmbeddingResponse:
+    def __init__(self, payload: str):
+        self.payload = payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        return False
+
+    def read(self):
+        return self.payload.encode("utf-8")
 
 
 def test_mock_llm_provider_text_generation():
@@ -72,3 +92,57 @@ def test_mock_vector_store():
 
     store.clear()
     assert len(store.search(v1, top_k=2)) == 0
+
+
+def test_ollama_embedding_provider_single_and_batch():
+    provider = OllamaEmbeddingProvider(expected_dimension=3)
+    payload = '{"embeddings":[[1.0,0.0,0.0],[0.0,1.0,0.0]]}'
+
+    with patch("urllib.request.urlopen", return_value=FakeEmbeddingResponse(payload)):
+        batch = provider.embed_batch(["first", "second"])
+
+    assert batch == [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+
+
+def test_ollama_embedding_provider_rejects_empty_input():
+    provider = OllamaEmbeddingProvider()
+
+    with pytest.raises(ProviderError):
+        provider.embed_text("   ")
+
+
+def test_ollama_embedding_provider_rejects_dimension_mismatch():
+    provider = OllamaEmbeddingProvider(expected_dimension=4)
+    payload = '{"embeddings":[[1.0,0.0,0.0]]}'
+
+    with patch("urllib.request.urlopen", return_value=FakeEmbeddingResponse(payload)):
+        with pytest.raises(ProviderError):
+            provider.embed_text("first")
+
+
+def test_ollama_embedding_provider_live_duplicate_fixture():
+    try:
+        req = urllib.request.Request("http://localhost:11434/api/tags", method="GET")
+        with urllib.request.urlopen(req, timeout=2.0) as response:
+            tags = __import__("json").loads(response.read().decode("utf-8"))
+    except Exception:
+        pytest.skip("Ollama runtime is unavailable")
+
+    if not any(model.get("name") == "nomic-embed-text:latest" or model.get("name", "").startswith("nomic-embed-text") for model in tags.get("models", [])):
+        pytest.skip("nomic-embed-text is not installed")
+
+    provider = OllamaEmbeddingProvider(model_name="nomic-embed-text", expected_dimension=None, timeout=60.0)
+    similar_a = provider.embed_text("Calculate velocity using distance and time")
+    similar_b = provider.embed_text("Find speed from traveled distance and elapsed time")
+    different = provider.embed_text("Sort an array using quicksort")
+
+    assert len(similar_a) > 0
+    assert len(similar_a) == len(similar_b) == len(different)
+
+
+def test_ollama_embedding_provider_rejects_invalid_json():
+    provider = OllamaEmbeddingProvider()
+
+    with patch("urllib.request.urlopen", return_value=FakeEmbeddingResponse("not-json")):
+        with pytest.raises(ProviderError):
+            provider.embed_text("first")

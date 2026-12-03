@@ -57,6 +57,23 @@ def test_generate_endpoint_official_ps8_contract():
     assert isinstance(first_item["difficulty"], float)
 
 
+def test_generate_endpoint_rejects_more_than_60():
+    response = client.post("/api/v1/generate", json={
+        "seed_question": "Calculate velocity",
+        "domain": "Physics",
+        "count": 61,
+    })
+    assert response.status_code == 422
+
+
+def test_review_and_export_routes_exist():
+    reviews = client.get("/api/v1/reviews")
+    assert reviews.status_code == 200
+
+    missing_export = client.get("/api/v1/runs/not-a-run/export/json")
+    assert missing_export.status_code == 404
+
+
 def test_generate_endpoint_invalid_request():
     # Test empty seed question
     payload = {

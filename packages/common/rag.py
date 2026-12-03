@@ -68,6 +68,29 @@ class DefaultRetriever(Retriever):
             return []
 
 
+class InMemoryKnowledgeRetriever(Retriever):
+    """Ingest approved knowledge and retrieve it through existing provider interfaces."""
+
+    def __init__(self, embedding_provider: EmbeddingProvider, vector_store: VectorStore):
+        self.embedding_provider = embedding_provider
+        self.vector_store = vector_store
+
+    def ingest_document(self, document_id: str, text: str, metadata: Optional[Dict[str, Any]] = None) -> None:
+        if not text or not text.strip():
+            raise ValueError("Knowledge document text cannot be empty.")
+        vector = self.embedding_provider.embed_text(text)
+        self.vector_store.add(document_id, vector, {**(metadata or {}), "text": text})
+
+    def retrieve(self, query: str, top_k: int = 3) -> List[Dict[str, Any]]:
+        if not query or not query.strip():
+            return []
+        try:
+            vector = self.embedding_provider.embed_text(query)
+            return self.vector_store.search(vector, top_k=top_k)
+        except Exception:
+            return []
+
+
 class DefaultKnowledgeContextProvider(KnowledgeContextProvider):
     """Default local Knowledge Context Provider."""
 
@@ -83,6 +106,19 @@ class DefaultKnowledgeContextProvider(KnowledgeContextProvider):
             "Calculate the velocity of a train traveling 450m in 15s."
         ]
 
+        retrieved = []
+        if self.retriever:
+            retrieved = self.retriever.retrieve(
+                f"{domain} {topic or ''} {b_level} approved formula learning objective worked example",
+                top_k=3,
+            )
+
+        retrieved_text = [
+            item.get("metadata", {}).get("text", "")
+            for item in retrieved
+            if item.get("metadata", {}).get("text")
+        ]
+
         patterns = [
             "Direct quantitative calculation (v = d / t)",
             "Real-world transportation scenario variation",
@@ -95,5 +131,5 @@ class DefaultKnowledgeContextProvider(KnowledgeContextProvider):
             difficulty_rubric=rubric,
             bloom_definitions=BLOOM_DEFINITIONS,
             generation_patterns=patterns,
-            benchmark_examples=benchmark_examples
+            benchmark_examples=benchmark_examples + retrieved_text
         )

@@ -1,29 +1,18 @@
 """
 Variation Planner module.
-Creates diverse, controlled VariationBlueprints applying strategy patterns
-(direct calculation, real-world scenario, reverse variable, comparison, data interpretation, etc.)
-while locking hard formulas and pedagogical objectives.
+Creates diverse VariationBlueprints with 8 rotating strategy patterns.
+Delegates all scenario/parameter selection to blueprint._make_blueprint
+so every domain gets its own realistic scenario table.
 """
 
 from abc import ABC, abstractmethod
-from typing import List, Optional, Dict, Any
+from typing import List, Optional
 
 from packages.schemas.models import VariationBlueprint, SeedQuestionAnalysis, RAGKnowledgeContext
-from apps.generator.blueprint import PHYSICS_KINEMATICS_SCENARIOS
-
-STRATEGIES = [
-    "direct_calculation",
-    "real_world_scenario",
-    "reverse_variable",
-    "comparison",
-    "data_interpretation",
-    "unit_conversion",
-    "constraint_scenario"
-]
+from apps.generator.blueprint import _make_blueprint, STRATEGIES
 
 
 class VariationPlanner(ABC):
-    """Abstract interface for planning question variation strategies."""
 
     @abstractmethod
     def plan_variations(
@@ -31,104 +20,100 @@ class VariationPlanner(ABC):
         analysis: SeedQuestionAnalysis,
         count: int,
         rag_context: Optional[RAGKnowledgeContext] = None,
-        start_index: int = 0
+        start_index: int = 0,
     ) -> List[VariationBlueprint]:
-        """Generate N diverse VariationBlueprint objects adhering to seed analysis."""
         pass
 
     @abstractmethod
     def repair_blueprint(
         self,
         blueprint: VariationBlueprint,
-        failure_reasons: List[str]
+        failure_reasons: List[str],
     ) -> VariationBlueprint:
-        """Repair a blueprint based on specific evaluator failure reasons."""
         pass
 
 
 class DefaultVariationPlanner(VariationPlanner):
-    """Default Variation Planner producing diverse blueprint strategies and failure repairs."""
 
     def plan_variations(
         self,
         analysis: SeedQuestionAnalysis,
         count: int,
         rag_context: Optional[RAGKnowledgeContext] = None,
-        start_index: int = 0
+        start_index: int = 0,
     ) -> List[VariationBlueprint]:
-        blueprints: List[VariationBlueprint] = []
+        domain = analysis.domain
+        topic = analysis.topic or analysis.subtopic or "Core Principles"
+        obj_text = analysis.learning_objective or f"Apply {domain} principles."
+        bloom = analysis.bloom_level or "Apply"
 
+        blueprints: List[VariationBlueprint] = []
         for offset in range(count):
             index = start_index + offset
             strategy = STRATEGIES[index % len(STRATEGIES)]
-            scen_tuple = PHYSICS_KINEMATICS_SCENARIOS[index % len(PHYSICS_KINEMATICS_SCENARIOS)]
-            scenario_name, dist_val, time_val = scen_tuple
-
-            # Extract formula from analysis
-            formula = analysis.formulas[0] if analysis.formulas else "v = d / t"
-
-            bp = VariationBlueprint(
-                domain=analysis.domain,
-                topic=analysis.topic,
-                learning_objective=analysis.learning_objective,
-                formula=formula,
-                task_type=analysis.question_type or "quantitative calculation",
-                scenario=scenario_name,
-                target_variable="velocity",
-                known_variables={
-                    "distance": dist_val,
-                    "time": time_val
-                },
-                units={
-                    "distance": "m",
-                    "time": "s",
-                    "velocity": "m/s"
-                },
-                strategy_name=strategy,
-                target_bloom_level=analysis.bloom_level or "Apply"
+            bp = _make_blueprint(
+                domain=domain,
+                topic=topic,
+                obj_text=obj_text,
+                index=index,
+                strategy=strategy,
+                bloom_level=bloom,
             )
             blueprints.append(bp)
-
         return blueprints
 
     def repair_blueprint(
         self,
         blueprint: VariationBlueprint,
-        failure_reasons: List[str]
+        failure_reasons: List[str],
     ) -> VariationBlueprint:
-        """Analyze failure feedback and return a repaired VariationBlueprint."""
         repaired = blueprint.model_copy(deep=True)
-        reasons_str = " ".join(failure_reasons).lower()
+        reasons = " ".join(failure_reasons).lower()
+        kv = repaired.known_variables
 
-        # 1. Duplicate failure -> Change scenario and strategy pattern
-        if "duplicate" in reasons_str:
-            curr_strat_idx = STRATEGIES.index(repaired.strategy_name) if repaired.strategy_name in STRATEGIES else 0
-            new_strat = STRATEGIES[(curr_strat_idx + 2) % len(STRATEGIES)]
-            repaired.strategy_name = new_strat
-            repaired.scenario = f"express {repaired.scenario}"
-            if "distance" in repaired.known_variables:
-                repaired.known_variables["distance"] += 120.0
-            if "time" in repaired.known_variables:
-                repaired.known_variables["time"] += 2.0
+        if "duplicate" in reasons:
+            curr = STRATEGIES.index(repaired.strategy_name) if repaired.strategy_name in STRATEGIES else 0
+            repaired.strategy_name = STRATEGIES[(curr + 3) % len(STRATEGIES)]
+            repaired.scenario = f"alternative {repaired.scenario}"
+            if "distance" in kv:
+                kv["distance"] = round(kv["distance"] + 120.0, 1)
+            elif "current" in kv:
+                kv["current"] = round(kv["current"] * 1.5, 4)
+            elif "actual" in kv:
+                kv["actual"] = round(kv["actual"] + 2.0, 1)
+                kv["theoretical"] = round(kv["theoretical"] + 2.0, 1)
+            elif "size" in kv:
+                kv["size"] = round(kv["size"] * 2.0)
+            elif "parameter_a" in kv:
+                kv["parameter_a"] = round(kv["parameter_a"] + 10.0, 1)
 
-        # 2. Objective failure -> Lock/restore core learning objective
-        if "objective" in reasons_str:
+        if "objective" in reasons or "bloom" in reasons:
             repaired.target_bloom_level = "Apply"
             repaired.task_type = "quantitative calculation"
 
-        # 3. Bloom taxonomy failure -> Aligns target Bloom level
-        if "bloom" in reasons_str:
-            repaired.target_bloom_level = "Apply"
+        if "difficulty" in reasons:
+            if "distance" in kv:
+                kv["distance"] = round(kv["distance"] * 1.5, 1)
+            elif "size" in kv:
+                kv["size"] = round(kv["size"] * 1.5)
+            elif "parameter_a" in kv:
+                kv["parameter_a"] = round(kv["parameter_a"] * 1.5, 1)
 
-        # 4. Difficulty failure -> Adjust numerical complexity/scale
-        if "difficulty" in reasons_str:
-            if "distance" in repaired.known_variables:
-                repaired.known_variables["distance"] = round(repaired.known_variables["distance"] * 1.5, 1)
-
-        # 5. Answer invalid -> Ensure valid clean numeric values
-        if "answer" in reasons_str:
-            repaired.known_variables["distance"] = 200.0
-            repaired.known_variables["time"] = 10.0
+        if "answer" in reasons:
+            if "distance" in kv:
+                kv["distance"] = 200.0
+                kv["time"] = 10.0
+            elif "current" in kv:
+                kv["current"] = 2.0
+                kv["resistance"] = 50.0
+            elif "actual" in kv:
+                kv["actual"] = 18.0
+                kv["theoretical"] = 20.0
+            elif "size" in kv:
+                kv["size"] = 1024.0
+                kv["constant"] = 1.0
+            elif "parameter_a" in kv:
+                kv["parameter_a"] = 60.0
+                kv["parameter_b"] = 12.0
 
         return repaired
-
