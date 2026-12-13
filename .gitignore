@@ -25,3 +25,15 @@ scratch/
 # OS
 .DS_Store
 Thumbs.db
+
+# Python package build artifacts
+*.egg-info/
+
+# Generated output files
+/assessment.json
+/output.json
+/variations.csv
+/variations.json
+
+# Generated evaluation reports
+/data/evaluation_report.json
